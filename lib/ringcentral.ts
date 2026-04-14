@@ -1,6 +1,14 @@
 import { SDK } from '@ringcentral/sdk';
 
-export type RingCentralAccount = 'lhc' | 'beth_israel';
+export type RingCentralAccount = 'lhc' | 'beth_israel' | 'okc';
+
+// Cache access token per account to avoid JWT exchange on every request (reduces 429 rate limits)
+const TOKEN_CACHE: Partial<Record<RingCentralAccount, { accessToken: string; refreshToken?: string; expiresAt: number }>> = {};
+const TOKEN_REFRESH_BUFFER_MS = 60 * 1000; // Refresh 1 minute before expiry
+
+function clearTokenCache(account: RingCentralAccount): void {
+  delete TOKEN_CACHE[account];
+}
 
 interface RingCentralConfig {
   clientId: string;
@@ -11,8 +19,16 @@ interface RingCentralConfig {
   jwtToken?: string; // JWT token to exchange for access token
 }
 
+function envPrefixForAccount(account: RingCentralAccount): string {
+  switch (account) {
+    case 'lhc': return 'RINGCENTRAL_LHC_';
+    case 'okc': return 'RINGCENTRAL_OK_';
+    default:    return 'RINGCENTRAL_BI_';
+  }
+}
+
 function getConfigForAccount(account: RingCentralAccount): RingCentralConfig {
-  const prefix = account === 'lhc' ? 'RINGCENTRAL_LHC_' : 'RINGCENTRAL_BI_';
+  const prefix = envPrefixForAccount(account);
   const rawJwt = process.env[`${prefix}JWT_TOKEN`] || '';
   const cleanedJwt = rawJwt.trim().replace(/^["']|["']$/g, '');
   const rawAccess = process.env[`${prefix}ACCESS_TOKEN`] || '';
@@ -78,15 +94,12 @@ class RingCentralService {
     this.platform = this.sdk.platform();
   }
 
-  private async exchangeJwtForAccessToken(jwtToken: string): Promise<{ access_token: string; refresh_token?: string; expires_in: number }> {
+  private async exchangeJwtForAccessToken(jwtToken: string, retryCount = 0): Promise<{ access_token: string; refresh_token?: string; expires_in: number }> {
     const tokenUrl = `${this.config.server}/restapi/oauth/token`;
-    
     const body = new URLSearchParams({
       grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion: jwtToken,
     });
-
-    // Use Basic Auth with client ID and secret
     const authHeader = 'Basic ' + Buffer.from(`${this.config.clientId}:${this.config.clientSecret}`).toString('base64');
 
     const response = await fetch(tokenUrl, {
@@ -97,6 +110,13 @@ class RingCentralService {
       },
       body: body.toString(),
     });
+
+    if (response.status === 429 && retryCount < 2) {
+      const waitMs = (retryCount + 1) * 2000; // 2s, then 4s
+      console.log(`[${this.account}] Rate limited (429), waiting ${waitMs / 1000}s before retry...`);
+      await new Promise((r) => setTimeout(r, waitMs));
+      return this.exchangeJwtForAccessToken(jwtToken, retryCount + 1);
+    }
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -109,35 +129,44 @@ class RingCentralService {
 
   async authenticate(): Promise<void> {
     try {
-      // If we have a JWT token, always exchange it for a fresh access token
-      // This ensures we always have a valid token (access tokens expire quickly)
+      // 1. Use cached token if still valid (avoid JWT exchange on every request)
+      const cached = TOKEN_CACHE[this.account];
+      if (cached && cached.expiresAt > Date.now() + TOKEN_REFRESH_BUFFER_MS) {
+        this.config.accessToken = cached.accessToken;
+        if (cached.refreshToken) this.config.refreshToken = cached.refreshToken;
+        return;
+      }
+
+      // 2. Exchange JWT for access token (only when cache miss or expired)
       if (this.config.jwtToken) {
-        console.log('Exchanging JWT token for access token...');
+        console.log(`[${this.account}] Exchanging JWT for access token...`);
         const tokenData = await this.exchangeJwtForAccessToken(this.config.jwtToken);
         this.config.accessToken = tokenData.access_token;
         if (tokenData.refresh_token) {
           this.config.refreshToken = tokenData.refresh_token;
         }
-        console.log(`Access token obtained (expires in ${tokenData.expires_in} seconds)`);
+        const expiresInMs = (tokenData.expires_in - 60) * 1000; // refresh 1 min early
+        TOKEN_CACHE[this.account] = {
+          accessToken: tokenData.access_token,
+          refreshToken: tokenData.refresh_token,
+          expiresAt: Date.now() + expiresInMs,
+        };
+        console.log(`[${this.account}] Token cached (valid ~${Math.round(tokenData.expires_in / 60)} min)`);
         return;
       }
 
-      // If access token is provided directly (and no JWT), use it
+      // 3. If access token is provided directly (and no JWT), use it
       if (this.config.accessToken) {
-        // Store the access token for direct API calls
-        // We don't need to set it in the SDK since we're making direct HTTP calls
-        console.log('RingCentral authentication successful (using provided access token)');
         return;
       }
 
-      // Otherwise, try to refresh if we have a refresh token
+      // 4. Try to refresh if we have a refresh token
       if (this.config.refreshToken) {
         await this.platform.refresh();
-        console.log('RingCentral authentication successful (refreshed token)');
         return;
       }
 
-      const prefix = this.account === 'lhc' ? 'RINGCENTRAL_LHC_' : 'RINGCENTRAL_BI_';
+      const prefix = envPrefixForAccount(this.account);
       throw new Error(`No access token or JWT for ${this.account}. Set ${prefix}JWT_TOKEN (or ${prefix}ACCESS_TOKEN) in .env.local.`);
     } catch (error: any) {
       console.error('RingCentral authentication failed:', error);
@@ -174,7 +203,7 @@ class RingCentralService {
   ): Promise<FaxMessage[]> {
     try {
       if (!this.config.accessToken) {
-        throw new Error(`RingCentral access token is required for account "${this.account}". Check ${this.account === 'lhc' ? 'RINGCENTRAL_LHC_' : 'RINGCENTRAL_BI_'}JWT_TOKEN in .env.local.`);
+        throw new Error(`RingCentral access token is required for account "${this.account}". Check ${envPrefixForAccount(this.account)}JWT_TOKEN in .env.local.`);
       }
 
       const startTime = startDate.toISOString();
@@ -272,7 +301,7 @@ class RingCentralService {
       await this.authenticate();
       
       if (!this.config.accessToken) {
-        throw new Error(`RingCentral access token is required for account "${this.account}". Check ${this.account === 'lhc' ? 'RINGCENTRAL_LHC_' : 'RINGCENTRAL_BI_'}JWT_TOKEN in .env.local.`);
+        throw new Error(`RingCentral access token is required for account "${this.account}". Check ${envPrefixForAccount(this.account)}JWT_TOKEN in .env.local.`);
       }
 
       // Extract the path from the full URI
@@ -289,15 +318,21 @@ class RingCentralService {
       if (!response.ok) {
         const errorText = await response.text();
         
-        // If we get 401, try to re-authenticate and retry once
+        // If we get 401, clear cache and re-authenticate, then retry once
         if (response.status === 401 && this.config.jwtToken) {
           console.log('Token expired, re-exchanging JWT token...');
+          clearTokenCache(this.account);
           const tokenData = await this.exchangeJwtForAccessToken(this.config.jwtToken);
           this.config.accessToken = tokenData.access_token;
           if (tokenData.refresh_token) {
             this.config.refreshToken = tokenData.refresh_token;
           }
-          
+          const expiresInMs = (tokenData.expires_in - 60) * 1000;
+          TOKEN_CACHE[this.account] = {
+            accessToken: tokenData.access_token,
+            refreshToken: tokenData.refresh_token,
+            expiresAt: Date.now() + expiresInMs,
+          };
           // Retry the request with new token
           const retryResponse = await this.makeApiCall(faxPath);
           if (!retryResponse.ok) {
@@ -326,7 +361,7 @@ class RingCentralService {
   async downloadFaxDocument(attachmentUri: string, retries: number = 3): Promise<Buffer> {
     try {
       if (!this.config.accessToken) {
-        throw new Error(`RingCentral access token is required for account "${this.account}". Check ${this.account === 'lhc' ? 'RINGCENTRAL_LHC_' : 'RINGCENTRAL_BI_'}JWT_TOKEN in .env.local.`);
+        throw new Error(`RingCentral access token is required for account "${this.account}". Check ${envPrefixForAccount(this.account)}JWT_TOKEN in .env.local.`);
       }
 
       // Extract the path from the full URI
@@ -379,16 +414,15 @@ class RingCentralService {
     }
   }
 
-  async updateReadStatus(faxUri: string, readStatus: 'Read' | 'Unread' = 'Read'): Promise<void> {
+  async updateReadStatus(faxUri: string, readStatus: 'Read' | 'Unread' = 'Read', retryCount = 0): Promise<void> {
+    const maxRetries = 3;
     try {
-      // Ensure we're authenticated
       await this.authenticate();
-      
+
       if (!this.config.accessToken) {
-        throw new Error(`RingCentral access token is required for account "${this.account}". Check ${this.account === 'lhc' ? 'RINGCENTRAL_LHC_' : 'RINGCENTRAL_BI_'}JWT_TOKEN in .env.local.`);
+        throw new Error(`RingCentral access token is required for account "${this.account}". Check ${envPrefixForAccount(this.account)}JWT_TOKEN in .env.local.`);
       }
 
-      // Extract the path from the full URI
       let faxPath: string;
       if (faxUri.startsWith('http://') || faxUri.startsWith('https://')) {
         const url = new URL(faxUri);
@@ -397,47 +431,47 @@ class RingCentralService {
         faxPath = faxUri;
       }
 
-      // RingCentral API: PUT request to update read status
-      const response = await this.makeApiCall(faxPath, {
-        method: 'PUT',
-        body: JSON.stringify({
-          readStatus: readStatus,
-        }),
-      });
+      const doPut = () =>
+        this.makeApiCall(faxPath, {
+          method: 'PUT',
+          body: JSON.stringify({ readStatus }),
+        });
+
+      let response = await doPut();
+
+      if (response.status === 429 && retryCount < maxRetries) {
+        const retryAfter = response.headers.get('Retry-After');
+        const waitSec = retryAfter ? parseInt(retryAfter, 10) : 5 + retryCount * 2;
+        const waitMs = Math.min(waitSec * 1000, 30 * 1000);
+        console.log(`[${this.account}] Rate limited (429), waiting ${waitSec}s before retry ${retryCount + 1}/${maxRetries}...`);
+        await new Promise((r) => setTimeout(r, waitMs));
+        return this.updateReadStatus(faxUri, readStatus, retryCount + 1);
+      }
 
       if (!response.ok) {
         const errorText = await response.text();
-        
-        // If we get 401, try to re-authenticate and retry once
+
         if (response.status === 401 && this.config.jwtToken) {
-          console.log('Token expired, re-exchanging JWT token...');
+          clearTokenCache(this.account);
           const tokenData = await this.exchangeJwtForAccessToken(this.config.jwtToken);
           this.config.accessToken = tokenData.access_token;
-          if (tokenData.refresh_token) {
-            this.config.refreshToken = tokenData.refresh_token;
+          if (tokenData.refresh_token) this.config.refreshToken = tokenData.refresh_token;
+          const expiresInMs = (tokenData.expires_in - 60) * 1000;
+          TOKEN_CACHE[this.account] = {
+            accessToken: tokenData.access_token,
+            refreshToken: tokenData.refresh_token,
+            expiresAt: Date.now() + expiresInMs,
+          };
+          response = await doPut();
+          if (!response.ok) {
+            const retryErrorText = await response.text();
+            throw new Error(`RingCentral API error: ${response.status} ${response.statusText} - ${retryErrorText}`);
           }
-          
-          // Retry the request with new token
-          const retryResponse = await this.makeApiCall(faxPath, {
-            method: 'PUT',
-            body: JSON.stringify({
-              readStatus: readStatus,
-            }),
-          });
-          
-          if (!retryResponse.ok) {
-            const retryErrorText = await retryResponse.text();
-            throw new Error(`RingCentral API error: ${retryResponse.status} ${retryResponse.statusText} - ${retryErrorText}`);
-          }
-          
           return;
         }
-        
+
         throw new Error(`RingCentral API error: ${response.status} ${response.statusText} - ${errorText}`);
       }
-
-      // Success - read status updated
-      return;
     } catch (error) {
       console.error('Error updating read status:', error);
       throw error;
